@@ -1,0 +1,57 @@
+============================================================
+CIN Risk Predictor — Community Edition
+防止患者隐私数据、模型文件、环境文件被误提交
+============================================================
+--- 病例数据（含患者隐私，绝对不能上传）---
+saved_cases.csv
+training_dataset_.csv
+cases_.csv
+
+--- 模型文件 ---
+*.cbm
+*.pkl
+*.joblib
+*.h5
+.onnx
+.model
+cin_catboost.cbm
+cin_xgb.json
+
+--- Python 缓存 ---
+pycache/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+--- 虚拟环境 ---
+.venv/
+venv/
+env/
+ENV/
+
+--- IDE 与编辑器 ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+--- 环境变量与密钥 ---
+.env
+.env.local
+.env.*.local
+secrets.json
+api_key.txt
+
+--- 日志与临时文件 ---
+*.log
+logs/
+tmp/
+temp/
