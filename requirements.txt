@@ -1,0 +1,6 @@
+CIN Risk Predictor — Community Edition
+Python >= 3.9
+ttkbootstrap>=1.10.1
+matplotlib>=3.5.0
+numpy>=1.21.0
+requests>=2.28.0
