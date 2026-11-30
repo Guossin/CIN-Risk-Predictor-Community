@@ -12,6 +12,14 @@
   <img alt="use" src="https://img.shields.io/badge/usage-research%20%2F%20decision--support-yellow">
 </p>
 
+## 🎬 Demo
+
+<video src="demo.mp4" controls width="920" preload="metadata" poster="preview.png">
+  Your browser does not support HTML5 video.
+</video>
+
+> 若无法播放，可 <a href="demo.mp4">下载视频文件</a>。
+
 This is an **open-source community client** built on top of the AI web application published in:
 
 > **Zhang J, Zhai Y, Liu C, et al.** *Development of an Artificial Intelligence Web Application for Predicting Chemotherapy-Induced Neutropenia in Patients With Non-Small Cell Lung Cancer: A Prospective Study.* **Cancer Medicine**, 2026; 15:e72020. DOI: `10.1002/cam4.72020`
