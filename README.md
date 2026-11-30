@@ -12,6 +12,11 @@
   <img alt="use" src="https://img.shields.io/badge/usage-research%20%2F%20decision--support-yellow">
 </p>
 
+> 主界面：患者指标录入表单 · 在线模型预测结果与 SHAP 归因图 · DeepSeek 辅助核对与报告输出。
+<div align="center">
+  <img src="demo_v2.0.jpg" alt="CIN 风险预测工具运行截图" width="920">
+</div>
+
 ## 🎬 Demo
 
 <video src="demo.mp4" controls width="920" preload="metadata">
