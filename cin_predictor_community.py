@@ -1,28 +1,91 @@
 # -*- coding: utf-8 -*-
-# 版本：ttkb_clinic_demo-Wnet-1116-5.py
-# 更新说明：重写 LLM 模拟输出，呈现 DeepSeek-R1 风格的多步推理链与结构化完整报告
+# =====================================================================
+#  临床药学 CIN 风险智能评估系统（在线协同版 V2.0）
+#  1127-2.py
+# ---------------------------------------------------------------------
+#  1127-2 修订（在 1127 版基础上，仅界面微调，其余功能不变）：
+#  1. STEP 03 移除“导出本次分析报告 (txt)”按钮（该功能暂时弃用）；
+#  2. STEP 03 模型按钮行调整为 3 个按钮：
+#     · 第 1 个：仅显示 png_deepseek_128.png 图标，不显示任何文字
+#       （仍为在线 DeepSeek-V3 · deepseek-chat，点击即调用在线 API）；
+#     · 第 2 个：png_chatGPT_64.png 图标 + “GPT-6 Astra” 文本（预留接口）；
+#     · 第 3 个：png_deepseek_64.png 图标 + “DeepSeek-r1:14b (Ollama)”
+#       文本（预留接口）；预留按钮仅作展示，始终禁用；
+# ---------------------------------------------------------------------
+#  由 ttkb_clinic_wnet_1116-5.py（本地演示版）升级而来，主要改动：
+#
+#  1. STEP 02 不再使用本地 CatBoost 模型/模拟推理，而是实时对接在线
+#     预测服务 http://39.96.172.15/（天津医大总医院 CIN CatBoost 模型，
+#     Cancer Medicine 2026;15:e72020）：
+#        - 将界面输入的 11 个指标打包为表单 POST 到该网站；
+#        - 从响应 HTML 中抓取预测概率 "The probability of CIN is [x]"；
+#        - 预测成功后立即抓取该网站动态生成的 SHAP 瀑布图
+#          (static/shap.png，每次预测均重新绘制) 并在本机显示。
+#  2. STEP 02 进度条改为指示真实的网络连接/推理/抓图阶段进度，
+#     网络操作全部在后台线程执行，界面不再卡顿。
+#  3. STEP 03 右侧大模型改为在线 DeepSeek API：
+#        - deepseek-chat   (DeepSeek-V3，常规分析报告)
+#        - deepseek-reasoner (DeepSeek-R1，输出真实推理链)
+#        - 真·流式 SSE 输出；提示词包含患者基本信息、11 项指标、
+#          CatBoost 输出与文献阈值方向，要求模型先核对再出报告；
+#        - 支持 API Key 本机记忆、报告导出为 txt。
+#  4. 其余主界面布局、病例保存 / 病例库 / 训练数据导出 / 菜单等
+#     功能与风格保持不变；保存病例时同步存档 SHAP 瀑布图。
+# ---------------------------------------------------------------------
+#  依赖：ttkbootstrap、requests（Pillow 可选，用于 SHAP 图缩放显示）
+#  仅限内部临床研究使用，预测结果不构成医疗决策依据。
+# =====================================================================
+
+import json
+import os
+import re
+import csv
+import time
+import queue
+import random
+import base64
+import threading
+from datetime import datetime
 
 import tkinter as tk
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
 from ttkbootstrap.dialogs import Messagebox
-import time
-import random
-import os
-import csv
-from datetime import datetime
 
-# --- matplotlib ---
-import matplotlib
-matplotlib.use("TkAgg")
-matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'Arial Unicode MS', 'DejaVu Sans']
-matplotlib.rcParams['axes.unicode_minus'] = False
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-import numpy as np
+import requests
+
+# PIL 用于 SHAP 图等比缩放显示；缺失时回退到 tkinter 原生 PNG 支持
+try:
+    from PIL import Image, ImageTk
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
 
 # ================= 0. 常量定义 =================
+APP_VERSION = "V2.0 (Online)"
+APP_TITLE = "临床药学不良反应快速检测系统（在线协同版）CIN-Risk-Predictor-Community v2.0"
+
 SAVED_CASES_FILE = "saved_cases.csv"
+SHAP_SAVE_DIR = "shap_images"          # 病例存档时 SHAP 图保存目录
+API_KEY_FILE = ".deepseek_key.json"    # 本机记忆的 DeepSeek API Key
+LLM_ICON_H = 36                        # STEP03 模型按钮图标统一显示高度(px)，调小则整行更矮
+
+# ---- 在线 CatBoost 预测服务 ----
+SERVER_URL = "http://39.96.172.15/"
+SHAP_URL = SERVER_URL + "static/shap.png"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/120.0.0.0 Safari/537.36")
+REQ_TIMEOUT = 15          # 单次请求超时（秒）
+REQ_RETRIES = 3           # 失败重试次数
+SHAP_TIMEOUT = 20         # SHAP 图下载超时（秒）
+
+# ---- DeepSeek 在线 API ----
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+DECISION_THRESHOLD = 0.348   # 论文最优 Youden 阈值
+
+# 从响应 HTML 抓取概率（形如  The probability of CIN is <strong>[0.62751]</strong>）
+RE_PROB = re.compile(r"\[([0-9.eE+-]+)\]")
 
 REGIMEN_OPTIONS = [
     (0, "PTX+CBP"), (1, "PTX+CBP+Tislelizumab"), (2, "PTX+CBP+Bev"),
@@ -47,452 +110,266 @@ REGIMEN_OPTIONS = [
 REGIMEN_DISPLAY = [f"{i} - {n}" for i, n in REGIMEN_OPTIONS]
 REGIMEN_INDEX = {f"{i} - {n}": i for i, n in REGIMEN_OPTIONS}
 
+# 论文 SHAP 分析中的高风险方案族（紫杉醇+铂类为核心）
 HIGH_RISK_REGIMENS = {0, 1, 2, 5, 8, 9, 10, 11, 12, 15, 17, 18, 22, 25, 27, 28, 29, 30, 32, 35, 36, 41, 51}
 
-THR_BSA = 1.624
-THR_LYM = 1.070
-THR_BMI = 25.344
-THR_ANC = 4.410
-DECISION_THRESHOLD = 0.348
+# 文献公开的关键特征阈值方向（Cancer Medicine 2026;15:e72020）
+THR_BSA = 1.624     # BSA 超过该值风险上升
+THR_LYM = 1.070     # 淋巴细胞低于该值风险上升
+THR_BMI = 25.344    # BMI 低于该值风险上升
+THR_ANC = 4.410     # 基线 ANC 低于该值风险上升
+
+# 病例库字段（在 1116 版基础上最后新增 SHAP图 存档路径列）
+CASE_FIELDS = [
+    "时间", "姓名", "性别", "年龄", "诊断", "化疗方案", "方案索引", "当前周期",
+    "BSA", "BMI", "WBC", "Lym", "eGFR", "ANC", "BIL", "ALT",
+    "预测风险概率", "风险等级", "标签_高危", "SHAP图",
+]
 
 
-# ================= 1. 模型推理 =================
-def predict_from_features(features):
-    shap_items = []
-    risk = 0.10
-
-    bsa = features["Body surface area"]
-    if bsa > THR_BSA:
-        contrib = min((bsa - THR_BSA) * 1.2, 0.32)
-        risk += contrib
-        shap_items.append((f"体表面积(BSA) = {bsa:.2f} m² (偏大)", contrib))
-    elif bsa > 1.5:
-        shap_items.append((f"体表面积(BSA) = {bsa:.2f} m²", 0.02))
-
-    lym = features["Lymphocyte count"]
-    if lym < THR_LYM:
-        contrib = min((THR_LYM - lym) * 0.28, 0.22)
-        risk += contrib
-        shap_items.append((f"淋巴细胞(Lym#) = {lym:.2f} ×10⁹/L (偏低)", contrib))
-
-    bmi = features["BMI"]
-    if bmi < THR_BMI:
-        contrib = min((THR_BMI - bmi) * 0.008, 0.12)
-        risk += contrib
-        shap_items.append((f"BMI = {bmi:.2f} kg/m² (偏低)", contrib))
-
-    anc = features["Absolute neutrophil count"]
-    if anc < THR_ANC:
-        contrib = min((THR_ANC - anc) * 0.028, 0.12)
-        risk += contrib
-        shap_items.append((f"基线ANC = {anc:.2f} ×10⁹/L (偏低)", contrib))
-
-    regimen = int(features["Chemotherapy regimen"])
-    if regimen in HIGH_RISK_REGIMENS:
-        contrib = 0.06
-        risk += contrib
-        rname = REGIMEN_OPTIONS[regimen][1]
-        shap_items.append((f"化疗方案 = {rname} (高风险)", contrib))
-
-    age = features["Age"]
-    if age > 70:
-        contrib = 0.03
-        risk += contrib
-        shap_items.append((f"年龄 = {age} 岁 (≥70)", contrib))
-
-    if features["Chemotherapy repetition cycle"] > 3:
-        risk += 0.02
-    if features["Alanine aminotransferase"] > 40:
-        risk += 0.02
-    if features["Glomerular filtration rate"] < 60:
-        risk += 0.03
-
-    risk = float(min(max(risk, 0.03), 0.95))
-    risk_level = "高危 (重度骨髓抑制风险)" if risk >= DECISION_THRESHOLD else "低危"
-
-    lines = ["【SHAP 核心特征归因解析】"]
-    if shap_items:
-        shap_items.sort(key=lambda x: -x[1])
-        for i, (desc, contrib) in enumerate(shap_items[:5], 1):
-            lines.append(f"{i}. {desc} → 推高风险 +{contrib:.3f}")
-    else:
-        lines.append("患者基线特征良好，无显著高危驱动因素。")
-    lines.append("-" * 40)
-    lines.append("【药学干预建议】")
-    if risk >= DECISION_THRESHOLD:
-        lines.append("1. 误区纠正：顺铂非核心驱动因素，不建议盲目减量。")
-        lines.append("2. 保疗效：维持顺铂标准剂量（40mg d1-3），维持 RDI>90%。")
-        lines.append("3. 防毒性：化疗后 24-72h 预防性使用长效 G-CSF（升白针）。")
-        lines.append("4. 补短板：强化肠内营养支持，纠正低蛋白血症。")
-    else:
-        lines.append("患者当前风险处于可控范围，建议按标准方案执行。")
-        lines.append("化疗后 d7、d14 复查血常规，密切观察 ANC 变化。")
-        lines.append("如出现 ANC<1.0×10⁹/L 或发热，立即启动 G-CSF 干预。")
-
-    return risk, risk_level, "\n".join(lines)
+# ================= 1. 在线 CatBoost 预测客户端 =================
+_thread_local = threading.local()
 
 
-# ================= 2. LLM =================
-def llm_response(patient_info, features, risk_prob, risk_level, model_name, api_key=""):
-    thinking, answer = _mock_llm_response(patient_info, features, risk_prob, risk_level, model_name)
-    if api_key and "DeepSeek" in model_name:
-        try:
-            real_answer = _call_deepseek_api(api_key, patient_info, features, risk_prob, risk_level)
-            if real_answer:
-                answer = real_answer
-                thinking = (
-                    f"[真实 API 调用成功] 正在使用 DeepSeek 云端模型进行推理...\n"
-                    f"输入诊断：{patient_info.get('diagnosis', '未填')}\n"
-                    f"化疗方案：{features.get('regimen_display', '未填')}\n"
-                    f"预测风险：{risk_prob*100:.1f}% ({risk_level})\n"
-                )
-        except Exception as e:
-            thinking = (
-                f"[API 调用失败，回退到本地模拟] {e}\n"
-                f"以下为本地模拟结果：\n"
-            ) + thinking
-    return thinking, answer
+def _get_session():
+    """每个线程独立的 requests 会话（与 v12 爬虫一致的连接复用策略）"""
+    if not hasattr(_thread_local, "sess"):
+        s = requests.Session()
+        s.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html"})
+        _thread_local.sess = s
+    return _thread_local.sess
 
 
-def _call_deepseek_api(api_key, patient_info, features, risk_prob, risk_level):
-    import requests
-    url = "https://api.deepseek.com/v1/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    prompt = (
-        f"你是一位资深临床药师。请针对以下患者生成精准药学分析报告：\n"
-        f"姓名: {patient_info.get('name', '未填')}, 性别: {patient_info.get('gender', '未填')}, "
-        f"年龄: {features['Age']}岁, 诊断: {patient_info.get('diagnosis', '未填')}\n"
-        f"化疗方案: {features.get('regimen_display', '未填')}, 当前周期: {features['Chemotherapy repetition cycle']}\n"
-        f"基线指标: BSA={features['Body surface area']}m², BMI={features['BMI']}, "
-        f"WBC={features['Leukocyte count']}×10⁹/L, ANC={features['Absolute neutrophil count']}×10⁹/L, "
-        f"Lym={features['Lymphocyte count']}×10⁹/L\n"
-        f"CatBoost预测的CIN风险: {risk_prob*100:.1f}% ({risk_level})\n\n"
-        f"请输出：一、风险评估综合判断 二、化疗方案评估 三、分级干预建议 四、监测与随访要点\n"
-        f"控制在 500 字以内，专业、简洁、可执行。"
-    )
-    payload = {
-        "model": "deepseek-chat",
-        "messages": [
-            {"role": "system", "content": "你是临床药学专家，输出结构化的药学分析报告。"},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.5, "max_tokens": 1500,
+def build_payload(features):
+    """
+    将界面特征字典打包为在线服务表单。
+    数值字段统一 4 位小数字符串，分类字段为整数字符串
+    （与 replicate_catboost_model-v12.py 中验证过的格式完全一致）。
+    """
+    return {
+        "Age":                           f"{float(features['Age']):.4f}",
+        "Body surface area":             f"{float(features['Body surface area']):.4f}",
+        "BMI":                           f"{float(features['BMI']):.4f}",
+        "Chemotherapy regimen":          str(int(round(float(features['Chemotherapy regimen'])))),
+        "Leukocyte count":               f"{float(features['Leukocyte count']):.4f}",
+        "Lymphocyte count":              f"{float(features['Lymphocyte count']):.4f}",
+        "Glomerular filtration rate":    f"{float(features['Glomerular filtration rate']):.4f}",
+        "Absolute neutrophil count":     f"{float(features['Absolute neutrophil count']):.4f}",
+        "Plasma bilirubin":              f"{float(features['Plasma bilirubin']):.4f}",
+        "Alanine aminotransferase":      f"{float(features['Alanine aminotransferase']):.4f}",
+        "Chemotherapy repetition cycle": str(int(round(float(features['Chemotherapy repetition cycle'])))),
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=30)
-    if r.status_code != 200:
-        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
-    content = r.json().get("choices", [{}])[0].get("message", {}).get("content", "")
-    return content.strip() if content else None
 
 
-def _mock_llm_response(patient_info, features, risk_prob, risk_level, model_name):
+def online_predict(features, timeout=REQ_TIMEOUT, max_retry=REQ_RETRIES):
     """
-    DeepSeek-R1 风格的多步推理链 + 结构化完整报告。
-    篇幅放大约 3 倍，逻辑链完整，专业可执行。
+    向在线 CatBoost 服务提交 11 项指标并抓取预测概率。
+    返回 (prob, elapsed_seconds, response_html)。
+    失败时经过指数退避重试后抛出异常。
     """
-    high_risk = risk_prob >= DECISION_THRESHOLD
-    name = patient_info.get("name") or "该患者"
-    gender = patient_info.get("gender", "未填")
-    diagnosis = patient_info.get("diagnosis", "未填诊断")
-    regimen_display = features.get("regimen_display", "化疗方案")
-    age = features["Age"]
-    bsa = features["Body surface area"]
-    bmi = features["BMI"]
-    wbc = features["Leukocyte count"]
-    lym = features["Lymphocyte count"]
-    gfr = features["Glomerular filtration rate"]
-    anc = features["Absolute neutrophil count"]
-    alt = features["Alanine aminotransferase"]
-    cycle = features["Chemotherapy repetition cycle"]
+    payload = build_payload(features)
+    s = _get_session()
+    last_err = None
+    for attempt in range(1, max_retry + 1):
+        try:
+            t0 = time.time()
+            r = s.post(SERVER_URL, data=payload, timeout=timeout)
+            r.raise_for_status()
+            elapsed = time.time() - t0
+            m = RE_PROB.search(r.text)
+            if not m:
+                raise ValueError("服务器响应中未找到预测概率值（可能服务正在维护）")
+            prob = float(m.group(1))
+            if not (0.0 <= prob <= 1.0):
+                raise ValueError(f"返回概率值异常: {prob}")
+            return prob, elapsed, r.text
+        except Exception as e:
+            last_err = e
+            if attempt < max_retry:
+                time.sleep(0.5 * attempt + 0.2 * random.random())
+    raise ConnectionError(
+        f"在线预测服务连接失败（已重试 {max_retry} 次）：{last_err}\n"
+        f"请检查本机网络，或稍后访问 {SERVER_URL} 确认服务状态。")
 
-    # 特征标志描述
-    bsa_flag = "偏高（> 1.624 阈值）" if bsa > THR_BSA else "正常范围"
-    lym_flag = "偏低（< 1.070 阈值）" if lym < THR_LYM else "正常范围"
-    bmi_flag = "偏低（< 25.344 阈值）" if bmi < THR_BMI else "正常范围"
-    anc_flag = "偏低（< 4.410 阈值）" if anc < THR_ANC else "正常范围"
 
-    # 找出 Top3 风险贡献
-    contributions = []
-    if bsa > THR_BSA:
-        contributions.append((f"BSA = {bsa:.2f} m²（偏大，绝对剂量偏高）", (bsa - THR_BSA) * 1.2))
-    if lym < THR_LYM:
-        contributions.append((f"Lym = {lym:.2f} ×10⁹/L（偏低，免疫储备不足）", (THR_LYM - lym) * 0.28))
-    if bmi < THR_BMI:
-        contributions.append((f"BMI = {bmi:.2f} kg/m²（偏低，营养储备不足）", (THR_BMI - bmi) * 0.008))
-    if anc < THR_ANC:
-        contributions.append((f"ANC = {anc:.2f} ×10⁹/L（偏低，骨髓储备不足）", (THR_ANC - anc) * 0.028))
-    contributions.sort(key=lambda x: -x[1])
-    top3 = contributions[:3]
-    while len(top3) < 3:
-        top3.append(("基线特征整体处于合理范围，无显著强风险驱动", 0.0))
+def fetch_shap_image(timeout=SHAP_TIMEOUT):
+    """
+    抓取在线服务在最近一次预测后动态生成的 SHAP 瀑布图 PNG 字节流。
+    注意：该图为“最后一次预测”对应的结果，因此必须在预测成功后
+    立即抓取，且多用户并发使用时可能互相覆盖（服务端单文件）。
+    """
+    s = _get_session()
+    r = s.get(SHAP_URL, params={"t": str(int(time.time() * 1000))}, timeout=timeout)
+    r.raise_for_status()
+    ctype = r.headers.get("Content-Type", "")
+    if "image" not in ctype:
+        raise ValueError(f"SHAP 图返回内容异常（Content-Type={ctype}）")
+    return r.content
 
-    timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
 
-    if high_risk:
-        # ============================================================
-        # 高危 · 详细推理链
-        # ============================================================
-        thinking = (
-            "💭 DeepSeek-R1 推理链 —— 逐步骤审题与规划\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 1 · 输入解析与数值合理性核对】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"患者基本信息：\n"
-            f"  · 姓名：{name}，{gender}，{age} 岁\n"
-            f"  · 诊断：{diagnosis}\n"
-            f"  · 化疗方案：{regimen_display}\n"
-            f"  · 当前周期：第 {cycle} 周期\n\n"
-            f"关键基线指标及其临床意义：\n"
-            f"  · BSA = {bsa} m² —— {bsa_flag}\n"
-            f"    化疗按体表面积给药，BSA 偏大意味着绝对剂量偏高，\n"
-            f"    骨髓暴露剂量与 CIN 风险呈正相关。\n"
-            f"  · Lymph = {lym} ×10⁹/L —— {lym_flag}\n"
-            f"    淋巴细胞反映免疫储备与骨髓代偿能力，低值提示代偿不足。\n"
-            f"  · BMI = {bmi} kg/m² —— {bmi_flag}\n"
-            f"  · ANC = {anc} ×10⁹/L —— {anc_flag}\n"
-            f"    基线 ANC 是骨髓储备的直接反映。\n"
-            f"  · WBC = {wbc} ×10⁹/L，eGFR = {gfr} mL/min/1.73m²，ALT = {alt} U/L\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 2 · 模型输出定位】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"CatBoost 预测风险 = {risk_prob*100:.1f}%\n"
-            f"决策阈值 = 0.348（对应 NCI-CTCAE ≥3 度 CIN 的最优 Youden 阈值）\n"
-            f"该患者超出阈值 {(risk_prob - 0.348)*100:.1f} 个百分点。\n\n"
-            f"这不是\"边缘信号\"，而是明确的高危分层。按 NCCN 的 CIN 风险分层，\n"
-            f"该患者应启动预防性干预，而非观望。\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 3 · SHAP 归因反查】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"按 SHAP 贡献度排序，核心驱动因子为：\n"
-            f"  ① {top3[0][0]}\n"
-            f"  ② {top3[1][0]}\n"
-            f"  ③ {top3[2][0]}\n\n"
-            f"反直觉点提醒：不是所有异常指标都是正向驱动因子。\n"
-            f"例如 Lym 若在正常偏高区间，反而可能下调整体风险；\n"
-            f"而 BSA 与化疗方案是两个最稳健的正向驱动来源。\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 4 · 自我质疑与定调】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"质疑 1：减量化疗是否更安全？\n"
-            f"  反驳：减量会降低相对剂量强度（RDI），可能损害疗效；\n"
-            f"        顺铂本身不是该患者唯一或主要驱动因子，减量收益有限。\n"
-            f"  定论：维持标准剂量。\n\n"
-            f"质疑 2：等到出现 CIN 再治疗是否够？\n"
-            f"  反驳：CIN 是急性毒性，事后补救意味着患者已经暴露于感染风险。\n"
-            f"  定论：必须预防性升白（G-CSF）。\n\n"
-            f"质疑 3：营养支持是否可以省略？\n"
-            f"  反驳：低蛋白、低储备是 CIN 复发的独立风险因素，营养是不可忽视的一环。\n"
-            f"  定论：营养强化同样必要。\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 5 · 干预策略分层】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"综合上述分析，我规划\"四步走\"干预策略：\n"
-            f"  ① 保疗效：维持标准剂量，RDI ≥ 90%\n"
-            f"  ② 防毒性：化疗后 24-72h 预防性长效 G-CSF\n"
-            f"  ③ 强营养：肠内营养优先，蛋白 1.2-1.5 g/kg/d\n"
-            f"  ④ 严监测：d7、d10、d14 复查血常规\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 6 · 输出组织】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"按\"风险判断 → 机制解析 → 方案评估 → 分级干预 → 监测随访 → 患者教育\"\n"
-            f"六段式组织输出，确保专业完整且可直接落地。\n"
-        )
+# ================= 2. DeepSeek 在线 API 客户端 =================
+def check_api_key(api_key):
+    if not api_key or not api_key.strip():
+        raise ValueError("请先在右侧输入 DeepSeek API Key（可在 platform.deepseek.com 申请）")
+    return api_key.strip()
 
-        answer = (
-            f"【{model_name} 智能药学分析报告】\n"
-            "════════════════════════════════════════════════════════════\n\n"
-            f"一、风险评估综合判断\n"
-            f"──────────────────────────────\n"
-            f"CatBoost 模型预测该患者的重度骨髓抑制（CIN）风险为 {risk_prob*100:.1f}%，\n"
-            f"远超决策阈值 0.348，处于 {risk_level} 分层。\n\n"
-            f"临床意义：CIN（≥3 度）对应 ANC < 1.0×10⁹/L，会显著增加发热性中性粒细胞\n"
-            f"减少（FN）、败血症、住院与剂量延迟的风险。结合该患者的基线画像，本结论\n"
-            f"不是\"边缘概率\"，而是需要立即启动预防性干预的明确高危状态。\n\n"
-            f"核心风险驱动因子（按 SHAP 贡献排序）：\n"
-            f"  ① {top3[0][0]}\n"
-            f"  ② {top3[1][0]}\n"
-            f"  ③ {top3[2][0]}\n\n"
-            f"二、机制解析 —— 为什么该患者风险高？\n"
-            f"──────────────────────────────\n"
-            f"(1) 化疗剂量暴露层面：\n"
-            f"    BSA = {bsa} m²，按体表面积给药导致绝对剂量偏高。骨髓是剂量限制性\n"
-            f"    器官，暴露越高，粒系前体细胞的凋亡越显著，CIN 风险随之升高。\n\n"
-            f"(2) 骨髓储备层面：\n"
-            f"    基线 ANC = {anc} ×10⁹/L、Lym = {lym} ×10⁹/L，反映化疗前骨髓的\n"
-            f"    代偿余地。储备越低，同样剂量打击下 ANC 谷值越深，恢复越慢。\n\n"
-            f"(3) 营养与代谢层面：\n"
-            f"    BMI = {bmi} kg/m²，低体重或低脂肪储备与化疗耐受性下降相关。\n"
-            f"    低蛋白血症削弱药物结合与代谢，可能延长骨髓抑制的持续时间。\n\n"
-            f"(4) 化疗方案内在毒性：\n"
-            f"    {regimen_display} 属于紫杉醇 + 铂类 + 免疫检查点抑制剂的联合方案，\n"
-            f"    PTX 与铂类存在协同的延迟性骨髓抑制，是 CIN 的经典高风险方案族。\n\n"
-            f"三、化疗方案评估\n"
-            f"──────────────────────────────\n"
-            f"当前方案：{regimen_display}（第 {cycle} 周期）\n\n"
-            f"• 铂类（顺铂/卡铂）：维持标准剂量，RDI ≥ 90%。\n"
-            f"  顺铂的骨髓抑制相对温和，减量收益有限且可能损害疗效。\n"
-            f"• 紫杉醇类（PTX 或白蛋白紫杉醇）：监测周围神经毒性。\n"
-            f"  紫杉醇是延迟性骨髓抑制的主要驱动之一，不因 CIN 风险而减量。\n"
-            f"• 免疫检查点抑制剂（PD-1/PD-L1）：筛查免疫相关不良反应（irAEs）。\n"
-            f"• 贝伐珠单抗（如适用）：监测高血压与蛋白尿。\n\n"
-            f"综合评估：不建议盲目减量。减量可能同时损害疗效与生存获益。\n"
-            f"正确的做法是\"足量化疗 + 预防性升白\"的组合策略。\n\n"
-            f"四、分级干预策略\n"
-            f"──────────────────────────────\n"
-            f"① 保疗效（推荐等级：强）\n"
-            f"   维持铂类标准剂量（40 mg d1-3 或等效 AUC 剂量），确保 RDI > 90%。\n\n"
-            f"② 防毒性（推荐等级：强）\n"
-            f"   化疗结束后 24-72 h 内，预防性皮下注射 PEG-rhG-CSF（长效，6 mg 单次）。\n"
-            f"   若发热 ≥ 38.0°C 或 ANC < 0.5×10⁹/L，立即升级为短效 G-CSF 每日注射。\n\n"
-            f"③ 强营养（推荐等级：中）\n"
-            f"   肠内营养优先，目标蛋白摄入 1.2-1.5 g/kg/d。\n"
-            f"   若 3 天内口服摄入不足 60%，启动口服营养补充（ONS）。\n\n"
-            f"④ 监测（推荐等级：强）\n"
-            f"   化疗后 d7、d10、d14 复查血常规，重点关注 ANC 与 PLT 的谷值时间。\n\n"
-            f"五、监测与随访方案\n"
-            f"──────────────────────────────\n"
-            f"【监测时间窗】\n"
-            f"  · d7：早期谷值预警（PTX 相关）\n"
-            f"  · d10：铂类延迟性谷值预警\n"
-            f"  · d14：判断恢复趋势，决定下一周期是否可行\n\n"
-            f"【触发条件】\n"
-            f"  · ANC < 1.0×10⁹/L → 加强 G-CSF\n"
-            f"  · ANC < 0.5×10⁹/L → 隔离防护 + 抗生素预防\n"
-            f"  · 发热 ≥ 38.0°C → 急诊评估，按 FN 路径处理\n"
-            f"  · PLT < 50×10⁹/L → 暂停抗凝，评估出血风险\n\n"
-            f"【随访节奏】\n"
-            f"  · 每周期结束后 1 周电话随访 1 次\n"
-            f"  · 下一个化疗周期前 3 天完成疗效与毒性综合评估\n\n"
-            f"六、患者教育与预警信号\n"
-            f"──────────────────────────────\n"
-            f"请患者及家属重点掌握以下\"红灯信号\"：\n"
-            f"  🔴 体温 ≥ 38.0°C：立即就诊，不要等待\n"
-            f"  🔴 寒战、咽痛、口腔溃疡：提示可能感染\n"
-            f"  🔴 皮肤瘀点、牙龈出血：提示血小板下降\n"
-            f"  🔴 极度乏力、心悸：提示贫血\n\n"
-            f"日常注意事项：\n"
-            f"  · 避免人群聚集，减少感染暴露\n"
-            f"  · 生食与生水严格避免，防止肠道感染\n"
-            f"  · 保证充分休息与蛋白质摄入\n\n"
-            f"—— {model_name} 生成于 {timestamp}\n"
-        )
 
-    else:
-        # ============================================================
-        # 低危 · 适度推理链
-        # ============================================================
-        thinking = (
-            "💭 DeepSeek-R1 推理链 —— 逐步骤审题与规划\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 1 · 输入解析】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"患者：{name}，{gender}，{age} 岁，{diagnosis}\n"
-            f"方案：{regimen_display}，第 {cycle} 周期\n"
-            f"基线：BSA {bsa}，BMI {bmi}，ANC {anc}，Lym {lym}\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 2 · 模型输出定位】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"CatBoost 预测风险 = {risk_prob*100:.1f}%\n"
-            f"决策阈值 = 0.348，该患者低于阈值，属于低危分层。\n\n"
-            f"基线指标整体良好，未见显著异常驱动因子。\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 3 · 关键因子核对】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"  · BSA = {bsa} m²，{bsa_flag}\n"
-            f"  · BMI = {bmi} kg/m²，{bmi_flag}\n"
-            f"  · Lym = {lym} ×10⁹/L，{lym_flag}\n"
-            f"  · ANC = {anc} ×10⁹/L，{anc_flag}\n\n"
-            f"未见需要立即干预的强信号。\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 4 · 自我质疑】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"质疑：低危是否可以完全放松监测？\n"
-            f"  反驳：CIN 的发生存在个体差异，\"低危\"不等于\"零风险\"。\n"
-            f"        部分患者基线良好，但化疗后仍可能出现延迟性谷值。\n"
-            f"  定论：按标准方案执行 + 常规监测，不预防性升白，但保持警惕。\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "【Step 5 · 输出组织】\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"按\"风险评估 → 方案评估 → 监测建议 → 患者教育\"四段式组织输出。\n"
-        )
+def deepseek_stream(api_key, model_id, system_prompt, user_prompt,
+                    on_chunk, should_stop,
+                    max_tokens=2400, temperature=0.4):
+    """
+    调用 DeepSeek 在线 API（流式 SSE），逐段回调输出。
 
-        answer = (
-            f"【{model_name} 智能药学分析报告】\n"
-            "════════════════════════════════════════════════════════════\n\n"
-            f"一、风险评估综合判断\n"
-            f"──────────────────────────────\n"
-            f"CatBoost 模型预测该患者的 CIN 风险为 {risk_prob*100:.1f}%，\n"
-            f"低于决策阈值 0.348，处于 {risk_level} 分层。\n\n"
-            f"临床意义：该患者当前不具备启动预防性 G-CSF 的循证指征。\n"
-            f"基线指标（BSA {bsa}、BMI {bmi}、ANC {anc}、Lym {lym}）整体处于合理范围，\n"
-            f"未见显著的高危驱动因素。\n\n"
-            f"二、化疗方案评估\n"
-            f"──────────────────────────────\n"
-            f"当前方案：{regimen_display}（第 {cycle} 周期）\n\n"
-            f"• 按标准方案执行，无需预防性减量\n"
-            f"• 维持 RDI > 85% 以保障疗效\n"
-            f"• 常规监测血常规与肝肾功能\n"
-            f"• 注意一般不良反应（恶心、乏力、周围神经症状）的对症处理\n\n"
-            f"三、监测与随访建议\n"
-            f"──────────────────────────────\n"
-            f"【监测节点】\n"
-            f"  · 化疗后 d7、d14 复查血常规\n"
-            f"  · 如无异常，下一周期前再次复查\n\n"
-            f"【触发升级干预的条件】\n"
-            f"  · 若 ANC < 1.0×10⁹/L，启动短效 G-CSF\n"
-            f"  · 若发热 ≥ 38.0°C，按 FN 路径处理\n"
-            f"  · 若出现明显乏力、牙龈出血、皮肤瘀点，立即复查\n\n"
-            f"【随访节奏】\n"
-            f"  · 每周期结束后 1 周电话随访\n"
-            f"  · 记录不良反应，为下一周期决策提供依据\n\n"
-            f"四、患者教育\n"
-            f"──────────────────────────────\n"
-            f"  ✅ 保持规律作息与充足蛋白质摄入\n"
-            f"  ✅ 出现发热 ≥ 38.0°C 或寒战立即就诊\n"
-            f"  ✅ 化疗后 1 周内避免人群聚集\n"
-            f"  ✅ 若出现牙龈出血、皮肤瘀点等异常，及时联系药师\n\n"
-            f"—— {model_name} 生成于 {timestamp}\n"
-        )
+    on_chunk(tag, text):  tag = "think"（R1 推理链） / "answer"（正式回答）
+    should_stop():        返回 True 时中断生成
+    返回 (answer_full, think_full)
+    """
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    body = {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "stream": True,
+        "max_tokens": max_tokens,
+    }
+    # deepseek-reasoner (R1) 不接受 temperature 等采样参数
+    if model_id == "deepseek-chat":
+        body["temperature"] = temperature
 
-    return thinking, answer
+    answer_full, think_full = [], []
+    with requests.post(DEEPSEEK_URL, headers=headers, json=body,
+                       stream=True, timeout=(10, 300)) as r:
+        if r.status_code != 200:
+            detail = r.text[:300]
+            if r.status_code == 401:
+                raise RuntimeError("API Key 无效或未充值（HTTP 401），请检查 Key。")
+            raise RuntimeError(f"DeepSeek API 调用失败 HTTP {r.status_code}: {detail}")
+        for raw in r.iter_lines(decode_unicode=True):
+            if should_stop():
+                break
+            if not raw or not raw.startswith("data:"):
+                continue
+            data = raw[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except Exception:
+                continue
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            rc = delta.get("reasoning_content")
+            ct = delta.get("content")
+            if rc:
+                think_full.append(rc)
+                on_chunk("think", rc)
+            if ct:
+                answer_full.append(ct)
+                on_chunk("answer", ct)
+    return "".join(answer_full), "".join(think_full)
+
+
+def build_prompts(features, patient_info, prob, level):
+    """
+    构造发给 DeepSeek 的系统提示词 + 用户提示词。
+    内容包括：患者基本信息、11 项基线指标、CatBoost 在线模型输出、
+    决策阈值与文献阈值方向，并要求模型先核对再输出五段式报告。
+    """
+    sys_p = (
+        "你是在三甲医院肿瘤内科与临床药学领域有 20 年经验的资深临床药师，"
+        "擅长肺癌化疗的骨髓抑制风险管理。请基于用户提供的真实数据输出专业、"
+        "严谨、可执行的中文药学分析报告：观点明确、逐条可落地、不虚构数据；"
+        "凡超出给定数据范围的判断需明确标注为推测。报告面向医务工作者内部参考。"
+    )
+
+    regimen_name = features.get("regimen_display", "未选择")
+    regimen_idx = features["Chemotherapy regimen"]
+    risk_regimen = "属于" if regimen_idx in HIGH_RISK_REGIMENS else "不属于"
+    bsa_flag = "高于阈值（风险↑）" if features["Body surface area"] > THR_BSA else "未超阈值"
+    lym_flag = "低于阈值（风险↑）" if features["Lymphocyte count"] < THR_LYM else "未低于阈值"
+    bmi_flag = "低于阈值（风险↑）" if features["BMI"] < THR_BMI else "未低于阈值"
+    anc_flag = "低于阈值（风险↑）" if features["Absolute neutrophil count"] < THR_ANC else "未低于阈值"
+
+    user_p = f"""请针对以下真实患者，核对 CatBoost 在线模型的风险预测并生成结构化药学分析报告。
+
+【患者基本信息】
+姓名: {patient_info.get('name', '未填')}；性别: {patient_info.get('gender', '未填')}；
+年龄: {features['Age']} 岁；诊断: {patient_info.get('diagnosis', '未填')}；
+化疗方案: {regimen_name}（方案编号 {regimen_idx}，文献高风险方案族判定：{risk_regimen}）；
+当前化疗周期: 第 {features['Chemotherapy repetition cycle']} 周期。
+
+【基线检验指标（CatBoost 模型输入，11 项）】
+体表面积 BSA: {features['Body surface area']:.2f} m²（文献阈值 1.624，本例{bsa_flag}）
+体质指数 BMI: {features['BMI']:.2f} kg/m²（文献阈值 25.344，本例{bmi_flag}）
+白细胞 WBC: {features['Leukocyte count']:.2f} ×10⁹/L
+中性粒细胞绝对值 ANC: {features['Absolute neutrophil count']:.2f} ×10⁹/L（文献阈值 4.410，本例{anc_flag}）
+淋巴细胞 Lym: {features['Lymphocyte count']:.2f} ×10⁹/L（文献阈值 1.070，本例{lym_flag}）
+肾小球滤过率 eGFR: {features['Glomerular filtration rate']:.2f} mL/min/1.73m²
+总胆红素 BIL: {features['Plasma bilirubin']:.2f} μmol/L
+丙氨酸转氨酶 ALT: {features['Alanine aminotransferase']:.2f} U/L
+
+【在线 CatBoost 模型预测输出（Cancer Medicine 2026;15:e72020，AUC=0.849）】
+预测 ≥3 度 CIN（ANC<1.0×10⁹/L）发生概率: {prob:.4f}（即 {prob*100:.1f}%）
+决策阈值: 0.348（测试集最优 Youden 阈值）
+模型风险分层: {level}
+
+【任务要求】
+第一步（核对）：结合上述指标与文献阈值方向，核验模型分层是否与临床直觉一致；
+若认为存在偏差请说明理由与你的修正意见，不可盲从模型。
+第二步（报告）：按以下结构输出，总长不超过 600 字：
+一、风险核对与综合判断（含概率、阈值对比结论）
+二、关键驱动因素分析（对照四个文献阈值逐项判断本例）
+三、化疗方案与干预建议（剂量强度/RDI、G-CSF 预防时机与指征、营养支持）
+四、监测与随访计划（血常规复查节点、升级干预的触发条件）
+五、患者教育要点（预警信号与就医指征）
+要求：专业、简洁、可直接执行；本报告仅供医务内部参考。"""
+    return sys_p, user_p
 
 
 # ================= 3. 主界面 =================
-class ClinicalPharmacyAppNet:
+class ClinicalPharmacyAppOnline:
     def __init__(self, root):
         self.root = root
-        self.root.title("临床药学不良反应快速检测系统（外网手动输入版）")
+        self.root.title(f"{APP_TITLE} {APP_VERSION}")
         self.root.geometry("1200x700")
         self.root.resizable(False, False)
         self.root.pack_propagate(False)
 
-        # 图片加载（带 fallback）
-        try:
-            self.img_deepseek_128 = tk.PhotoImage(file="png_deepseek_128.png")
-        except Exception:
-            try:
-                self.img_deepseek_128 = tk.PhotoImage(file="png_deepseek_64.png").subsample(2, 2)
-            except Exception:
-                self.img_deepseek_128 = None
-        try:
-            self.img_chatGPT = tk.PhotoImage(file="png_chatGPT_64.png").subsample(2, 2)
-        except Exception:
-            self.img_chatGPT = None
-        try:
-            self.img_qwen = tk.PhotoImage(file="png_qwen_64.png").subsample(2, 2)
-        except Exception:
-            self.img_qwen = None
+        # 图片加载（带 fallback：缺失时回退到同系列图标，再失败则置 None）
+        self.img_deepseek_128 = self._load_icon(
+            (("png_deepseek_128.png", None), ("png_deepseek_64.png", 2)))
+        self.img_chatgpt_64 = self._load_icon((("png_chatGPT_64.png", None),))
+        self.img_deepseek_64 = self._load_icon((("png_deepseek_64.png", None),))
 
+        # ---- 事件队列（后台线程 → UI）----
+        self.q = queue.Queue()
+
+        # ---- 模型按钮定义 ----
+        #  icon_only: True=按钮仅显示图标不显示文字；
+        #  reserved:  True=预留接口，仅作展示、始终禁用；
+        #  btn_text:  按钮上显示的文字（可含 \n 换行），缺省用 name
         self.LLM_MODELS = [
-            {"name": "DeepSeek-R1:14b", "source": "Ollama local", "icon": "",
-             'png': self.img_deepseek_128, 'long_logo': True},
-            {"name": "GPT5.6 Luna",     "source": "OpenAI API", "icon": "",
-             'png': self.img_chatGPT},
-            {"name": "Qwen3.5:9b",      "source": "Llama.cpp", "icon": "",
-             'png': self.img_qwen},
+            {"name": "DeepSeek-V3", "source": "在线 API · deepseek-chat",
+             "model_id": "deepseek-chat", "png": self.img_deepseek_128,
+             "icon_only": True, "reserved": False},
+            {"name": "GPT-6 Astra", "source": "预留接口",
+             "model_id": None, "png": self.img_chatgpt_64,
+             "icon_only": False, "reserved": True,
+             "btn_text": "GPT-6 Astra"},
+            {"name": "DeepSeek-r1:14b (Ollama)", "source": "预留接口",
+             "model_id": None, "png": self.img_deepseek_64,
+             "icon_only": False, "reserved": True,
+             "btn_text": "DeepSeek-r1:14b\n(Ollama)"},
         ]
 
-        # 特征变量
+        # 特征变量（默认值 = 论文 Table 1 中位基线）
         self.var_age = ttk.IntVar(value=65)
         self.var_bsa = ttk.DoubleVar(value=1.66)
         self.var_bmi = ttk.DoubleVar(value=23.46)
@@ -514,18 +391,57 @@ class ClinicalPharmacyAppNet:
 
         # API Key
         self.var_api_key = ttk.StringVar(value="")
+        self.var_remember_key = ttk.BooleanVar(value=False)
+        self._load_saved_key()
 
-        # LLM 状态
-        self.last_prediction = None
-        self.llm_char_queue = []
+        # 状态
+        self.last_prediction = None      # dict: features/patient_info/prob/level/summary/shap_bytes
         self.llm_running = False
-        self.llm_stop_flag = False
+        self.llm_stop_flag = threading.Event()
         self.llm_buttons = {}
+        self._predicting = False
+
+        # 进度条缓动目标
+        self._prog_target = 0.0
+        self._prog_hold = False          # True 时缓动不超过 target（等待阶段）
+        self._prog_anim_on = False
+
+        # SHAP 图显示引用（防 GC）
+        self._shap_photo_small = None
+        self._shap_photo_big = None
+        self._shap_bytes = None
 
         self.session_stats = {"predicted": 0, "alerted": 0, "saved": 0}
 
         self.create_widgets()
+        self._poll_queue()               # 启动队列轮询
+        self._log_line(f"系统就绪。在线预测服务: {SERVER_URL}")
 
+    @staticmethod
+    def _load_icon(candidates, icon_h=LLM_ICON_H):
+        """按候选顺序加载 PNG 图标，候选项为 (文件名, subsample倍数)；全部失败返回 None。
+        有 PIL 时把图标等比缩放到统一高度 icon_h（不管源文件实际多大），
+        使按钮行高由文字决定、保持紧凑一致；无 PIL 时退回 subsample 逐级减半（近似）"""
+        for fname, sub in candidates:
+            try:
+                if _HAS_PIL:
+                    pil = Image.open(fname)
+                    w = max(1, round(pil.width * icon_h / pil.height))
+                    pil = pil.resize((w, icon_h), Image.LANCZOS)
+                    return ImageTk.PhotoImage(pil)
+                img = tk.PhotoImage(file=fname)
+                if sub:
+                    img = img.subsample(sub, sub)
+                while img.height() > icon_h:
+                    img = img.subsample(2, 2)
+                return img
+            except Exception:
+                continue
+        return None
+
+    # ------------------------------------------------ ----------
+    #                    界 面 构 建
+    # ------------------------------------------------ ----------
     def create_widgets(self):
         # 菜单栏
         menu_frame = ttk.Frame(self.root, bootstyle="secondary")
@@ -557,6 +473,18 @@ class ClinicalPharmacyAppNet:
         menu_about.add_command(label="版权与版本信息", command=self.show_about_info)
         mbtn_about["menu"] = menu_about
 
+        mbtn_srv = ttk.Menubutton(menu_frame, text="服务", bootstyle="secondary")
+        mbtn_srv.pack(side="left", padx=2, pady=2)
+        menu_srv = tk.Menu(mbtn_srv, tearoff=0)
+        menu_srv.add_command(label="🌐 测试在线预测服务连通性", command=self.test_server)
+        menu_srv.add_command(label="🔗 在浏览器打开预测网站", command=self.open_server_page)
+        mbtn_srv["menu"] = menu_srv
+
+        # 会话统计（右侧）
+        self.lbl_stats = ttk.Label(menu_frame, text="本次会话: 预测 0 | 高危 0 | 存档 0",
+                                   bootstyle="secondary", font=("微软雅黑", 9))
+        self.lbl_stats.pack(side="right", padx=8)
+
         # 主体容器
         main_frame = ttk.Frame(self.root)
         main_frame.pack(fill="both", expand=True, padx=10, pady=8)
@@ -569,13 +497,12 @@ class ClinicalPharmacyAppNet:
         left_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
 
         # ========================================================
-        # STEP 01: 患者信息与临床指标（7 行布局，宽度瘦身）
+        # STEP 01: 患者信息与临床指标（布局与 1116 版一致）
         # ========================================================
         input_frame = ttk.Labelframe(left_frame, text=" STEP 01: 患者信息与临床指标（手动输入） ",
                                      padding=8, bootstyle="primary")
         input_frame.pack(fill="x", pady=(0, 4))
 
-        # ---- 第 0 行：姓名 / 性别 / 年龄 ----
         r = 0
         ttk.Label(input_frame, text="姓名:", bootstyle="secondary").grid(row=r, column=0, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_name, width=8, bootstyle="secondary").grid(row=r, column=1, sticky="w", padx=(0, 4), pady=2)
@@ -584,7 +511,6 @@ class ClinicalPharmacyAppNet:
         ttk.Label(input_frame, text="年龄:", bootstyle="secondary").grid(row=r, column=4, sticky="e", padx=(2, 1), pady=2)
         ttk.Spinbox(input_frame, from_=18, to=99, textvariable=self.var_age, width=4, bootstyle="secondary").grid(row=r, column=5, sticky="w", padx=(0, 2), pady=2)
 
-        # ---- 第 1 行：诊断 / 化疗方案 / 周期 ----
         r = 1
         ttk.Label(input_frame, text="诊断:", bootstyle="secondary").grid(row=r, column=0, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_diagnosis, width=10, bootstyle="secondary").grid(row=r, column=1, sticky="w", padx=(0, 4), pady=2)
@@ -594,10 +520,8 @@ class ClinicalPharmacyAppNet:
         ttk.Label(input_frame, text="周期:", bootstyle="secondary").grid(row=r, column=4, sticky="e", padx=(2, 1), pady=2)
         ttk.Spinbox(input_frame, from_=1, to=20, textvariable=self.var_cycle, width=4, bootstyle="secondary").grid(row=r, column=5, sticky="w", padx=(0, 2), pady=2)
 
-        # 分隔线
         ttk.Separator(input_frame, orient="horizontal", bootstyle="primary").grid(row=2, column=0, columnspan=6, sticky="ew", pady=2)
 
-        # ---- 第 3 行：身高 / 体重 / 自动计算按钮 ----
         r = 3
         ttk.Label(input_frame, text="身高(cm):", bootstyle="secondary").grid(row=r, column=0, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_height, width=5, bootstyle="secondary").grid(row=r, column=1, sticky="w", padx=(0, 4), pady=2)
@@ -606,17 +530,14 @@ class ClinicalPharmacyAppNet:
         ttk.Button(input_frame, text="📐 自动计算", bootstyle="info-outline",
                    command=self.auto_calc_bmi_bsa, width=10).grid(row=r, column=4, columnspan=2, sticky="w", padx=(2, 2), pady=2)
 
-        # ---- 第 4 行：BSA / BMI ----
         r = 4
         ttk.Label(input_frame, text="BSA(m²):", bootstyle="secondary").grid(row=r, column=0, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_bsa, width=5, bootstyle="secondary").grid(row=r, column=1, sticky="w", padx=(0, 4), pady=2)
         ttk.Label(input_frame, text="BMI(kg/m²):", bootstyle="secondary").grid(row=r, column=2, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_bmi, width=5, bootstyle="secondary").grid(row=r, column=3, sticky="w", padx=(0, 4), pady=2)
 
-        # 分隔线
         ttk.Separator(input_frame, orient="horizontal", bootstyle="primary").grid(row=5, column=0, columnspan=6, sticky="ew", pady=2)
 
-        # ---- 第 6 行：WBC / ANC / Lym ----
         r = 6
         ttk.Label(input_frame, text="WBC(×10⁹/L):", bootstyle="secondary").grid(row=r, column=0, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_wbc, width=5, bootstyle="secondary").grid(row=r, column=1, sticky="w", padx=(0, 4), pady=2)
@@ -625,7 +546,6 @@ class ClinicalPharmacyAppNet:
         ttk.Label(input_frame, text="Lym(×10⁹/L):", bootstyle="secondary").grid(row=r, column=4, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_lym, width=5, bootstyle="secondary").grid(row=r, column=5, sticky="w", padx=(0, 2), pady=2)
 
-        # ---- 第 7 行：eGFR / ALT / BIL ----
         r = 7
         ttk.Label(input_frame, text="eGFR:", bootstyle="secondary").grid(row=r, column=0, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_gfr, width=5, bootstyle="secondary").grid(row=r, column=1, sticky="w", padx=(0, 4), pady=2)
@@ -634,7 +554,6 @@ class ClinicalPharmacyAppNet:
         ttk.Label(input_frame, text="BIL(μmol/L):", bootstyle="secondary").grid(row=r, column=4, sticky="e", padx=(2, 1), pady=2)
         ttk.Entry(input_frame, textvariable=self.var_bil, width=5, bootstyle="secondary").grid(row=r, column=5, sticky="w", padx=(0, 2), pady=2)
 
-        # ---- 第 8 行：保存 / 清空 ----
         r = 8
         btn_bar_input = ttk.Frame(input_frame)
         btn_bar_input.grid(row=r, column=0, columnspan=6, pady=(4, 2), sticky="w")
@@ -646,85 +565,131 @@ class ClinicalPharmacyAppNet:
                    bootstyle="secondary-outline", command=self.clear_inputs, width=8).pack(side="left", padx=5)
 
         # ========================================================
-        # STEP 02: CatBoost 预测 + SHAP
+        # STEP 02: 在线 CatBoost 预测 + SHAP 瀑布图抓取
         # ========================================================
-        predict_frame = ttk.Labelframe(left_frame, text=" STEP 02: 本地 CatBoost 模型推理与 SHAP 归因 ",
+        predict_frame = ttk.Labelframe(left_frame, text=" STEP 02: 在线 CatBoost 预测 (39.96.172.15) 与 SHAP 归因 ",
                                        padding=8, bootstyle="danger")
         predict_frame.pack(fill="both", expand=True)
 
         top_bar = ttk.Frame(predict_frame)
-        top_bar.pack(fill="x", pady=(0, 4))
-        self.btn_predict = ttk.Button(top_bar, text="🚀 启动本地 CatBoost 模型预测",
+        top_bar.pack(fill="x", pady=(0, 2))
+        self.btn_predict = ttk.Button(top_bar, text="🚀 上传指标至在线模型预测",
                                       bootstyle="danger", command=self.run_prediction, width=26)
         self.btn_predict.pack(side="left", padx=(0, 6))
         self.progress = ttk.Progressbar(top_bar, length=200, bootstyle="danger-striped",
-                                         mode="determinate", maximum=100)
+                                        mode="determinate", maximum=100, value=0)
         self.progress.pack(side="left", fill="x", expand=True)
+        self.lbl_progress = ttk.Label(top_bar, text="待开始", width=26,
+                                      bootstyle="secondary", font=("微软雅黑", 8))
+        self.lbl_progress.pack(side="left", padx=(6, 0))
 
         self.lbl_risk = ttk.Label(predict_frame, text="风险状态: 待预测",
-                                  font=("微软雅黑", 12, "bold"), bootstyle="warning", width=40, anchor="center")
-        self.lbl_risk.pack(pady=4)
+                                  font=("微软雅黑", 12, "bold"), bootstyle="warning",
+                                  width=40, anchor="center")
+        self.lbl_risk.pack(pady=2)
 
-        text_border = ttk.Frame(predict_frame, bootstyle="secondary", padding=1)
-        text_border.pack(padx=4, pady=(2, 4), fill="both", expand=True)
-        self.txt_shap = tk.Text(text_border, height=10, width=40, font=("Consolas", 10),
-                                bg="#fdfdfd", relief="flat", borderwidth=0)
+        # 左：连接日志 / 结果摘要 ；右：SHAP 瀑布图
+        result_row = ttk.Frame(predict_frame)
+        result_row.pack(fill="both", expand=True)
+        result_row.grid_columnconfigure(0, weight=1)
+        result_row.grid_columnconfigure(1, weight=0)
+
+        text_border = ttk.Frame(result_row, bootstyle="secondary", padding=1)
+        text_border.grid(row=0, column=0, sticky="nsew", padx=(2, 4))
+        self.txt_shap = tk.Text(text_border, height=9, width=34, font=("Consolas", 9),
+                                bg="#fdfdfd", relief="flat", borderwidth=0,
+                                state="disabled", wrap="word")
         self.txt_shap.pack(fill="both", expand=True)
+        self.txt_shap.tag_config("log", foreground="#555555", font=("Consolas", 9))
+        self.txt_shap.tag_config("ok", foreground="#198754", font=("Consolas", 9, "bold"))
+        self.txt_shap.tag_config("err", foreground="#dc3545", font=("Consolas", 9, "bold"))
+        self.txt_shap.tag_config("hint", foreground="#0d6efd", font=("Consolas", 9))
+        self.txt_shap.tag_config("head", foreground="#212529", font=("Consolas", 9, "bold"))
 
-        # ========================================================
-        # 右侧：STEP 03 大模型
-        # ========================================================
+        shap_border = ttk.Frame(result_row, bootstyle="secondary", padding=1)
+        shap_border.grid(row=0, column=1, sticky="ns")
+        self.lbl_shap = ttk.Label(shap_border, text="SHAP 瀑布图\n\n完成在线预测后\n自动从服务端抓取\n\n（点击查看大图 / 保存）",
+                                  anchor="center", bootstyle="secondary",
+                                  font=("微软雅黑", 9), width=22)
+        self.lbl_shap.pack(ipadx=4, ipady=4, fill="both", expand=True)
+        self.lbl_shap.bind("<Button-1>", self.show_shap_window)
+
+        # ========== 右侧：STEP 03 在线大模型 ==========
         right_frame = ttk.Frame(main_frame)
         right_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
 
-        llm_frame = ttk.Labelframe(right_frame, text=" STEP 03: 大模型药学智能决策支持 ",
-                                    padding=10, bootstyle="success")
+        llm_frame = ttk.Labelframe(right_frame, text=" STEP 03: DeepSeek 在线药学智能决策支持 ",
+                                   padding=10, bootstyle="success")
         llm_frame.pack(fill="both", expand=True)
 
-        # ---- 3 个模型按钮 ----
+        # ---- 模型按钮 ----
+        #  第 1 个：仅 png_deepseek_128.png 图标（在线 DeepSeek-V3，可点击）；
+        #  第 2/3 个：图标+文字（GPT-6 Astra / DeepSeek-r1:14b Ollama），
+        #  预留接口仅展示、始终禁用；图标缺失时回退为纯文本按钮。
+        #  按钮使用专用样式 Model.TButton（克隆 success-outline 配色、
+        #  字号略小），保证长文本 “DeepSeek-r1:14b (Ollama)” 不被截断。
+        st = ttk.Style()
+        base = "success.Outline.TButton"
+        cfg, mp = {}, {}
+        for opt in ("foreground", "background", "bordercolor", "lightcolor",
+                    "darkcolor", "focuscolor", "focuswidth", "padding",
+                    "borderwidth", "embossed", "width"):
+            v = st.lookup(base, opt)
+            if v:
+                cfg[opt] = v
+            try:
+                m = st.map(base, opt)
+            except Exception:
+                m = None
+            if m:
+                mp[opt] = m
+        st.configure("Model.TButton", font=("微软雅黑", 8), **cfg)
+        if mp:
+            st.map("Model.TButton", **mp)
+
         btn_frame = ttk.Frame(llm_frame)
         btn_frame.pack(fill="x", pady=(0, 4))
         for model in self.LLM_MODELS:
-            if model.get('long_logo'):
-                btn = ttk.Button(
-                    btn_frame,
-                    image=model['png'] if model['png'] else "",
-                    bootstyle="success-outline",
-                    command=lambda m=model: self.run_llm_analysis(m),
-                    state="disabled",
-                )
-                btn.pack(side="left", expand=True, fill="x", padx=2, ipady=8)
+            btn = ttk.Button(
+                btn_frame,
+                style="Model.TButton",
+                state="disabled",           # 预测完成前统一禁用
+            )
+            if not model["reserved"]:
+                btn.config(command=lambda m=model: self.run_llm_analysis(m))
+            if model["png"] is not None and model["icon_only"]:
+                btn.config(image=model["png"])
+                btn.pack(side="left", expand=True, fill="both", padx=2, ipady=4)
+            elif model["png"] is not None:
+                btn.config(image=model["png"],
+                           text=model.get("btn_text", model["name"]),
+                           compound="left")
+                btn.pack(side="left", expand=True, fill="both", padx=2, ipady=4)
             else:
-                btn = ttk.Button(
-                    btn_frame,
-                    text=f"{model['icon']} {model['name']}\n({model['source']})",
-                    bootstyle="success-outline",
-                    command=lambda m=model: self.run_llm_analysis(m),
-                    state="disabled",
-                    image=model['png'] if model['png'] else "",
-                    compound=LEFT,
-                )
-                btn.pack(side="left", expand=True, fill="x", padx=2, ipady=5)
+                btn.config(text=f"{model.get('btn_text', model['name'])}\n({model['source']})")
+                btn.pack(side="left", expand=True, fill="both", padx=2, ipady=4)
             self.llm_buttons[model["name"]] = btn
 
         # ---- API Key ----
         api_bar = ttk.Frame(llm_frame)
-        api_bar.pack(fill="x", pady=(0, 4))
-        ttk.Label(api_bar, text="🔑 DeepSeek API Key (可选):",
+        api_bar.pack(fill="x", pady=(0, 2))
+        ttk.Label(api_bar, text="🔑 API Key:",
                   font=("微软雅黑", 9), bootstyle="secondary").pack(side="left", padx=(0, 5))
-        ttk.Entry(api_bar, textvariable=self.var_api_key, width=40, show="●",
+        ttk.Entry(api_bar, textvariable=self.var_api_key, width=34, show="●",
                   bootstyle="secondary").pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(api_bar, text="本机记住", variable=self.var_remember_key,
+                        bootstyle="secondary").pack(side="left", padx=(5, 0))
 
         # ---- 状态栏 ----
         self.lbl_llm_status = ttk.Label(
-            llm_frame, text="⚪ 请先完成 STEP 02 模型预测",
+            llm_frame, text="⚪ 请先完成 STEP 02 在线预测",
             font=("微软雅黑", 9, "bold"), bootstyle="secondary", anchor="center"
         )
         self.lbl_llm_status.pack(fill="x", pady=(0, 3))
 
         ttk.Separator(llm_frame, orient="horizontal", bootstyle="success").pack(fill="x", pady=2)
 
-        # ---- 输出区 ----
+        # ---- 流式输出区 ----
         text_container = tk.Frame(llm_frame, bg="#2b2d38")
         text_container.pack(fill="both", expand=True, pady=(4, 4))
         scrollbar = ttk.Scrollbar(text_container, bootstyle="dark")
@@ -753,7 +718,68 @@ class ClinicalPharmacyAppNet:
         ttk.Label(ctrl_frame, text="📌 仅限内部使用，结果仅供参考",
                   bootstyle="secondary", font=("Consolas", 8, "italic")).pack(side="right")
 
-    # ================= 4. 核心交互 =================
+    # ------------------------------------------------ ----------
+    #                 日志 / 进度 辅助（UI 线程内调用）
+    # ------------------------------------------------ ----------
+    def _log_line(self, text, tag="log"):
+        self.txt_shap.configure(state="normal")
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.txt_shap.insert(tk.END, f"[{ts}] {text}\n", tag)
+        self.txt_shap.see(tk.END)
+        self.txt_shap.configure(state="disabled")
+
+    def _clear_log(self):
+        self.txt_shap.configure(state="normal")
+        self.txt_shap.delete(1.0, tk.END)
+        self.txt_shap.configure(state="disabled")
+
+    def _set_progress(self, pct, msg=None):
+        """设置进度目标（缓动动画在 _animate_progress 中完成）"""
+        self._prog_target = float(pct)
+        if msg is not None:
+            self.lbl_progress.config(text=msg)
+        self._ensure_anim()
+
+    def _snap_progress(self, pct, msg=None):
+        """进度条直接归位（用于失败/重置，不做缓动）"""
+        self._prog_target = float(pct)
+        self.progress.config(value=pct)
+        if msg is not None:
+            self.lbl_progress.config(text=msg)
+
+    def _animate_progress(self):
+        """进度条向目标值缓动；到达目标后停止（新阶段事件会经 _ensure_anim 重启）"""
+        cur = float(self.progress["value"])
+        tgt = self._prog_target
+        if abs(tgt - cur) > 0.4:
+            self.progress["value"] = cur + (tgt - cur) * 0.14
+            self.root.after(40, self._animate_progress)
+        else:
+            self.progress["value"] = tgt
+            self._prog_anim_on = False
+
+    def _ensure_anim(self):
+        if not self._prog_anim_on:
+            self._prog_anim_on = True
+            self.root.after(40, self._animate_progress)
+
+    def _update_stats(self):
+        self.lbl_stats.config(text=("本次会话: 预测 %d | 高危 %d | 存档 %d"
+                                    % (self.session_stats["predicted"],
+                                       self.session_stats["alerted"],
+                                       self.session_stats["saved"])))
+
+    def _set_llm_buttons_state(self, state):
+        """统一设置模型按钮状态；预留接口按钮始终保持禁用（仅展示）"""
+        for model in self.LLM_MODELS:
+            btn = self.llm_buttons.get(model["name"])
+            if btn is None:
+                continue
+            btn.config(state="disabled" if model.get("reserved") else state)
+
+    # ------------------------------------------------ ----------
+    #                STEP 02：在线预测（后台线程）
+    # ------------------------------------------------ ----------
     def _read_all_fields(self):
         regimen_str = self.var_regimen.get()
         if regimen_str not in REGIMEN_INDEX:
@@ -786,8 +812,264 @@ class ClinicalPharmacyAppNet:
             raise ValueError(f"BSA={features['Body surface area']} 超出合理范围 [1.0, 3.0]")
         if features["BMI"] < 10 or features["BMI"] > 50:
             raise ValueError(f"BMI={features['BMI']} 超出合理范围 [10, 50]")
+        for k, lo, hi in [("Age", 18, 99), ("Leukocyte count", 0.1, 60),
+                          ("Lymphocyte count", 0.01, 20),
+                          ("Absolute neutrophil count", 0.01, 40),
+                          ("Glomerular filtration rate", 1, 250),
+                          ("Plasma bilirubin", 0, 100),
+                          ("Alanine aminotransferase", 0, 1000)]:
+            if not (lo <= features[k] <= hi):
+                raise ValueError(f"{k}={features[k]} 超出合理范围 [{lo}, {hi}]")
         return features, patient_info
 
+    def run_prediction(self):
+        if self._predicting:
+            return
+        try:
+            features, patient_info = self._read_all_fields()
+        except Exception as e:
+            Messagebox.show_warning("输入有误", str(e), parent=self.root)
+            return
+
+        self._predicting = True
+        self.btn_predict.config(text="⚙️ 在线推理中...", state="disabled")
+        self.btn_save.config(state="disabled")
+        self._set_llm_buttons_state("disabled")
+        self.lbl_llm_status.config(text="⚪ 等待在线预测完成...", bootstyle="secondary")
+
+        self._clear_log()
+        self._shap_bytes = None
+        self.lbl_shap.config(text="SHAP 瀑布图抓取中...",
+                             image="", bootstyle="secondary")
+        self._shap_photo_small = None
+        self._shap_photo_big = None
+
+        self.progress.config(bootstyle="danger-striped")
+        self._set_progress(5, "校验输入...")
+        self._log_line(f"患者: {patient_info['name']} | 方案: {features['regimen_display']}")
+
+        t = threading.Thread(target=self._worker_predict,
+                             args=(features, patient_info), daemon=True)
+        t.start()
+
+    def _worker_predict(self, features, patient_info):
+        """后台线程：上传 → 等待推理 → 解析概率 → 抓取 SHAP 图"""
+        try:
+            self.q.put(("prog", 12, "连接 39.96.172.15 ..."))
+            self.q.put(("log", f"已建立参数包（11 项指标），正在连接在线预测服务...", "log"))
+            self.q.put(("prog", 45, "上传指标，等待服务器推理..."))
+
+            prob, elapsed, html = online_predict(features)
+            self.q.put(("prog", 70, "解析预测结果..."))
+            self.q.put(("log", f"服务器响应耗时 {elapsed:.2f}s，预测概率 = {prob:.5f}", "ok"))
+
+            level = "高危 (重度骨髓抑制风险)" if prob >= DECISION_THRESHOLD else "低危"
+            self.q.put(("prog", 75, "抓取 SHAP 瀑布图..."))
+            try:
+                shap_bytes = fetch_shap_image()
+                self.q.put(("log", f"SHAP 瀑布图抓取成功（{len(shap_bytes) // 1024} KB）", "ok"))
+            except Exception as e:
+                shap_bytes = None
+                self.q.put(("log", f"SHAP 图抓取失败（不影响概率结果）: {e}", "err"))
+            self.q.put(("prog", 95, "生成结果摘要..."))
+            self.q.put(("pred_done", features, patient_info, prob, level, shap_bytes))
+        except Exception as e:
+            self.q.put(("pred_fail", str(e)))
+
+    def _finish_prediction(self, features, patient_info, prob, level, shap_bytes):
+        """UI 线程：预测结果落地"""
+        prob_pct = prob * 100
+        self._predicting = False
+        self.btn_predict.config(text="🚀 上传指标至在线模型预测", state="normal")
+
+        if prob >= DECISION_THRESHOLD:
+            self.lbl_risk.config(text=f"风险状态: {level} ({prob_pct:.1f}%)", bootstyle="danger")
+            self.session_stats["alerted"] += 1
+        else:
+            self.lbl_risk.config(text=f"风险状态: {level} ({prob_pct:.1f}%)", bootstyle="success")
+        self.session_stats["predicted"] += 1
+        self._update_stats()
+
+        # ---- 结果摘要 + 文献阈值方向提示 ----
+        gap = (prob - DECISION_THRESHOLD) * 100
+        lines = [
+            ("【在线 CatBoost 预测结果】", "head"),
+            (f"≥3度 CIN 发生概率: {prob:.5f} ({prob_pct:.1f}%)", "head"),
+            (f"决策阈值: 0.348 | 分层: {level}", "head"),
+            (f"距阈值: {gap:+.1f} 个百分点", "log"),
+            ("", "log"),
+            ("【文献阈值方向提示（供核对）】", "hint"),
+        ]
+        if features["Body surface area"] > THR_BSA:
+            lines.append((f"· BSA {features['Body surface area']:.2f} > 1.624 → 风险↑", "hint"))
+        if features["Lymphocyte count"] < THR_LYM:
+            lines.append((f"· Lym {features['Lymphocyte count']:.2f} < 1.070 → 风险↑", "hint"))
+        if features["BMI"] < THR_BMI:
+            lines.append((f"· BMI {features['BMI']:.2f} < 25.344 → 风险↑", "hint"))
+        if features["Absolute neutrophil count"] < THR_ANC:
+            lines.append((f"· ANC {features['Absolute neutrophil count']:.2f} < 4.410 → 风险↑", "hint"))
+        if int(features["Chemotherapy regimen"]) in HIGH_RISK_REGIMENS:
+            lines.append((f"· 方案 {features['regimen_display']} 属高风险族 → 风险↑", "hint"))
+        lines.append(("", "log"))
+        lines.append(("精确逐特征贡献请见右侧 SHAP 瀑布图。", "log"))
+
+        self.txt_shap.configure(state="normal")
+        for txt, tag in lines:
+            self.txt_shap.insert(tk.END, txt + "\n", tag)
+        self.txt_shap.configure(state="disabled")
+
+        # ---- SHAP 图显示 ----
+        if shap_bytes:
+            self._show_shap_image(shap_bytes)
+
+        self.last_prediction = {
+            "features": features, "patient_info": patient_info,
+            "prob": prob, "level": level, "shap_bytes": shap_bytes,
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self.btn_save.config(state="normal")
+        self._set_llm_buttons_state("normal")
+        self.lbl_llm_status.config(text="⚪ 大模型就绪，请选择 DeepSeek 模型启动分析", bootstyle="success")
+        self._set_progress(100, "完成 ✓")
+
+    def _fail_prediction(self, err):
+        self._predicting = False
+        self.btn_predict.config(text="🚀 上传指标至在线模型预测", state="normal")
+        self.progress.config(bootstyle="danger")
+        self._snap_progress(0, "连接失败 ✗")
+        self._log_line(err, "err")
+        self.lbl_risk.config(text="风险状态: 在线预测失败", bootstyle="danger")
+        self.lbl_llm_status.config(text="⚪ 请先完成 STEP 02 在线预测", bootstyle="secondary")
+        Messagebox.show_error("在线预测失败", err, parent=self.root)
+
+    # ------------------------------------------------ ----------
+    #                  SHAP 图显示 / 大图窗口
+    # ------------------------------------------------ ----------
+    def _show_shap_image(self, png_bytes):
+        self._shap_bytes = png_bytes
+        try:
+            if _HAS_PIL:
+                img = Image.open(__import__("io").BytesIO(png_bytes)).convert("RGBA")
+                w = 300
+                h = int(img.height * w / img.width)
+                small = img.resize((w, h), Image.LANCZOS)
+                self._shap_photo_small = ImageTk.PhotoImage(small)
+            else:
+                self._shap_photo_small = tk.PhotoImage(
+                    data=base64.b64encode(png_bytes).decode("ascii"))
+            self.lbl_shap.config(image=self._shap_photo_small, text="",
+                                 bootstyle="secondary")
+        except Exception as e:
+            self.lbl_shap.config(text=f"SHAP 图解码失败: {e}", image="",
+                                 bootstyle="secondary")
+
+    def show_shap_window(self, event=None):
+        if not self._shap_bytes:
+            return
+        win = ttk.Toplevel(self.root)
+        win.title("SHAP 瀑布图（本次在线预测）")
+        win.transient(self.root)
+        try:
+            if _HAS_PIL:
+                img = Image.open(__import__("io").BytesIO(self._shap_bytes))
+                self._shap_photo_big = ImageTk.PhotoImage(img)
+            else:
+                self._shap_photo_big = tk.PhotoImage(
+                    data=base64.b64encode(self._shap_bytes).decode("ascii"))
+            ttk.Label(win, image=self._shap_photo_big, bootstyle="secondary").pack(padx=10, pady=10)
+        except Exception as e:
+            ttk.Label(win, text=f"图片显示失败: {e}", bootstyle="danger").pack(padx=20, pady=20)
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(bar, text="💾 另存为 PNG", bootstyle="success-outline",
+                   command=lambda: self._save_shap_png(win)).pack(side="left", padx=(0, 8))
+        ttk.Label(win, text="提示：该图为服务端针对最近一次预测动态生成",
+                  bootstyle="secondary", font=("微软雅黑", 8)).pack(side="left")
+
+    def _save_shap_png(self, parent):
+        if not self._shap_bytes:
+            return
+        os.makedirs(SHAP_SAVE_DIR, exist_ok=True)
+        fname = os.path.join(SHAP_SAVE_DIR,
+                             f"shap_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        try:
+            with open(fname, "wb") as f:
+                f.write(self._shap_bytes)
+            Messagebox.show_info("保存成功", f"SHAP 瀑布图已保存至:\n{fname}", parent=parent)
+        except Exception as e:
+            Messagebox.show_error("保存失败", str(e), parent=parent)
+
+    # ------------------------------------------------ ----------
+    #                     事件队列轮询（UI 主循环）
+    # ------------------------------------------------ ----------
+    def _poll_queue(self):
+        try:
+            while True:
+                ev = self.q.get_nowait()
+                kind = ev[0]
+                if kind == "log":
+                    self._log_line(ev[1], ev[2])
+                elif kind == "prog":
+                    self._set_progress(ev[1], ev[2])
+                elif kind == "pred_done":
+                    self._finish_prediction(*ev[1:])
+                elif kind == "pred_fail":
+                    self._fail_prediction(ev[1])
+                elif kind == "llm_chunk":
+                    self._append_llm_chunk(ev[1], ev[2])
+                elif kind == "llm_done":
+                    self._finish_llm(ev[1])
+                elif kind == "llm_fail":
+                    self._fail_llm(ev[1])
+        except queue.Empty:
+            pass
+        self.root.after(50, self._poll_queue)
+
+    # ------------------------------------------------ ----------
+    #                  测试在线服务连通性
+    # ------------------------------------------------ ----------
+    def test_server(self):
+        self._clear_log()
+        self._log_line("正在测试在线预测服务连通性（金标准样例，期望 0.62751）...", "log")
+        self.btn_predict.config(state="disabled")
+
+        def worker():
+            gold = {
+                "Age": 68.0, "Body surface area": 2.11, "BMI": 18.36,
+                "Chemotherapy regimen": 10, "Leukocyte count": 6.38,
+                "Lymphocyte count": 1.18, "Glomerular filtration rate": 79.55,
+                "Absolute neutrophil count": 3.62, "Plasma bilirubin": 11.5,
+                "Alanine aminotransferase": 14.83,
+                "Chemotherapy repetition cycle": 3.0,
+            }
+            try:
+                prob, elapsed, _ = online_predict(gold)
+                ok = abs(prob - 0.62751) < 0.01
+                verdict = "一致，服务正常" if ok else "存在偏差，请谨慎使用"
+                self.q.put(("log",
+                            f"金标准期望 0.62751 | 实测 {prob:.5f} | 耗时 {elapsed:.2f}s → {verdict}",
+                            "ok" if ok else "err"))
+            except Exception as e:
+                self.q.put(("log", str(e), "err"))
+
+        def waiter(task):
+            if task.is_alive():
+                self.root.after(400, waiter, task)
+            else:
+                self.btn_predict.config(state="normal")
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        self.root.after(500, waiter, t)
+
+    def open_server_page(self):
+        import webbrowser
+        webbrowser.open(SERVER_URL)
+
+    # ------------------------------------------------ ----------
+    #           自动计算 BMI / BSA（Mosteller 公式）
+    # ------------------------------------------------ ----------
     def auto_calc_bmi_bsa(self):
         try:
             h = float(self.var_height.get())
@@ -803,53 +1085,6 @@ class ClinicalPharmacyAppNet:
                 parent=self.root)
         except Exception as e:
             Messagebox.show_warning("计算失败", f"请检查身高体重输入：\n{e}", parent=self.root)
-
-    def run_prediction(self):
-        try:
-            features, patient_info = self._read_all_fields()
-        except Exception as e:
-            Messagebox.show_warning("输入有误", str(e), parent=self.root)
-            return
-
-        self.btn_predict.config(text="⚙️ 模型推理中...", state="disabled")
-        self.btn_save.config(state="disabled")
-        self.progress['value'] = 0
-        self.root.update()
-        for i in range(1, 13):
-            t = i / 12
-            self.progress['value'] = 65 * (1 - (1 - t) ** 2)
-            self.root.update()
-            time.sleep(random.uniform(0.03, 0.05))
-        for i in range(1, 11):
-            self.progress['value'] = 65 + 23 * (i / 10)
-            self.root.update()
-            time.sleep(random.uniform(0.04, 0.06))
-        for i in range(1, 9):
-            self.progress['value'] = 88 + 12 * (i / 8)
-            self.root.update()
-            time.sleep(random.uniform(0.04, 0.07))
-        self.progress['value'] = 100
-        self.root.update()
-        time.sleep(0.15)
-
-        prob, level, shap_text = predict_from_features(features)
-        self.btn_predict.config(text="🚀 启动本地 CatBoost 模型预测", state="normal")
-
-        self.txt_shap.delete(1.0, tk.END)
-        self.txt_shap.insert(tk.END, shap_text)
-        prob_percent = prob * 100
-        if prob >= DECISION_THRESHOLD:
-            self.lbl_risk.config(text=f"风险状态: {level} ({prob_percent:.1f}%)", bootstyle="danger")
-            self.session_stats["alerted"] += 1
-        else:
-            self.lbl_risk.config(text=f"风险状态: {level} ({prob_percent:.1f}%)", bootstyle="success")
-        self.session_stats["predicted"] += 1
-
-        self.last_prediction = (features, patient_info, prob, level, shap_text)
-        self.btn_save.config(state="normal")
-        for btn in self.llm_buttons.values():
-            btn.config(state="normal")
-        self.lbl_llm_status.config(text="⚪ 大模型就绪，请选择模型启动分析", bootstyle="success")
 
     def clear_inputs(self):
         if not Messagebox.yesno("确认清空", "确定要清空所有输入吗？\n（不会删除已保存的病例库）", parent=self.root):
@@ -870,28 +1105,49 @@ class ClinicalPharmacyAppNet:
         self.var_anc.set(4.40)
         self.var_bil.set(8.60)
         self.var_alt.set(19.00)
-        self.txt_shap.delete(1.0, tk.END)
+        self._clear_log()
+        self._log_line("输入已清空。", "log")
         self.lbl_risk.config(text="风险状态: 待预测", bootstyle="warning")
-        self.progress['value'] = 0
+        self.progress.config(bootstyle="danger-striped")
+        self._snap_progress(0, "待开始")
+        self._shap_bytes = None
+        self._shap_photo_small = None
+        self.lbl_shap.config(text="SHAP 瀑布图\n\n完成在线预测后\n自动从服务端抓取\n\n（点击查看大图 / 保存）",
+                             image="", bootstyle="secondary")
         self.last_prediction = None
         self.btn_save.config(state="disabled")
-        self.llm_stop_flag = True
-        self.llm_running = False
-        self.llm_char_queue = []
         self.txt_llm.delete(1.0, tk.END)
-        for btn in self.llm_buttons.values():
-            btn.config(state="disabled")
+        self._set_llm_buttons_state("disabled")
         self.btn_stop_llm.config(state="disabled")
-        self.lbl_llm_status.config(text="⚪ 请先完成 STEP 02 模型预测", bootstyle="secondary")
+        self.lbl_llm_status.config(text="⚪ 请先完成 STEP 02 在线预测", bootstyle="secondary")
 
-    # ================= 5. 病例保存 / 查看 / 导出 =================
+    # ------------------------------------------------ ----------
+    #                病例保存 / 查看 / 导出（含 SHAP 存档）
+    # ------------------------------------------------ ----------
     def save_current_case(self):
         if not self.last_prediction:
-            Messagebox.show_warning("提示", "请先完成 STEP 02 模型预测！", parent=self.root)
+            Messagebox.show_warning("提示", "请先完成 STEP 02 在线预测！", parent=self.root)
             return
-        features, patient_info, prob, level, shap_text = self.last_prediction
+        p = self.last_prediction
+        features, patient_info = p["features"], p["patient_info"]
+        prob, level = p["prob"], p["level"]
+
+        # 存档 SHAP 图
+        shap_path = ""
+        if p.get("shap_bytes"):
+            os.makedirs(SHAP_SAVE_DIR, exist_ok=True)
+            safe_name = re.sub(r'[\\/:*?"<>| ]', "_", patient_info["name"])[:20]
+            shap_path = os.path.join(
+                SHAP_SAVE_DIR,
+                f"shap_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe_name}.png")
+            try:
+                with open(shap_path, "wb") as f:
+                    f.write(p["shap_bytes"])
+            except Exception:
+                shap_path = ""
+
         row = {
-            "时间": time.strftime('%Y-%m-%d %H:%M:%S'),
+            "时间": p.get("time", time.strftime('%Y-%m-%d %H:%M:%S')),
             "姓名": patient_info["name"],
             "性别": patient_info["gender"],
             "年龄": features["Age"],
@@ -907,21 +1163,25 @@ class ClinicalPharmacyAppNet:
             "ANC": features["Absolute neutrophil count"],
             "BIL": features["Plasma bilirubin"],
             "ALT": features["Alanine aminotransferase"],
-            "预测风险概率": round(prob, 4),
+            "预测风险概率": round(prob, 5),
             "风险等级": level,
             "标签_高危": 1 if prob >= DECISION_THRESHOLD else 0,
+            "SHAP图": shap_path,
         }
         file_exists = os.path.exists(SAVED_CASES_FILE)
         try:
             with open(SAVED_CASES_FILE, "a", newline="", encoding="utf-8-sig") as f:
-                writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+                writer = csv.DictWriter(f, fieldnames=CASE_FIELDS, restval="")
                 if not file_exists:
                     writer.writeheader()
                 writer.writerow(row)
             self.session_stats["saved"] += 1
-            Messagebox.show_info("保存成功",
-                f"病例已保存至 {SAVED_CASES_FILE}\n累计本次会话已保存 {self.session_stats['saved']} 条。",
-                parent=self.root)
+            self._update_stats()
+            msg = (f"病例已保存至 {SAVED_CASES_FILE}\n"
+                   f"累计本次会话已保存 {self.session_stats['saved']} 条。")
+            if shap_path:
+                msg += f"\nSHAP 图已存档:\n{shap_path}"
+            Messagebox.show_info("保存成功", msg, parent=self.root)
         except Exception as e:
             Messagebox.show_error("保存失败", f"写入文件时出错：\n{e}", parent=self.root)
 
@@ -990,7 +1250,7 @@ class ClinicalPharmacyAppNet:
     def _show_case_detail(self, parent_win, row):
         win = ttk.Toplevel(parent_win)
         win.title(f"📋 {row.get('姓名', '匿名')} - 病例详情")
-        w, h = 700, 550
+        w, h = 700, 600
         x = (win.winfo_screenwidth() - w) // 2
         y = (win.winfo_screenheight() - h) // 2 - 30
         win.geometry(f"{w}x{h}+{x}+{y}")
@@ -1003,9 +1263,26 @@ class ClinicalPharmacyAppNet:
         ttk.Label(header, text=f"时间: {row.get('时间', '')}",
                   font=("微软雅黑", 9), bootstyle="secondary").pack(side="right")
 
-        text = tk.Text(win, font=("Consolas", 10), wrap="word", bg="#fdfdfd",
-                        relief="flat", borderwidth=0)
-        text.pack(fill="both", expand=True, padx=15, pady=(0, 10))
+        body = ttk.Frame(win)
+        body.pack(fill="both", expand=True, padx=15)
+
+        text = tk.Text(body, font=("Consolas", 10), wrap="word", bg="#fdfdfd",
+                       relief="flat", borderwidth=0, height=22)
+        text.pack(side="left", fill="both", expand=True)
+
+        # 若存档了 SHAP 图则尝试显示
+        shap_file = row.get("SHAP图", "")
+        if shap_file and os.path.exists(shap_file) and _HAS_PIL:
+            try:
+                img = Image.open(shap_file)
+                w0 = 400
+                img = img.resize((w0, int(img.height * w0 / img.width)), Image.LANCZOS)
+                photo = ImageTk.PhotoImage(img)
+                ttk.Label(body, image=photo, bootstyle="secondary").pack(
+                    side="right", padx=(10, 0), anchor="n")
+                win._case_shap_photo = photo  # 防 GC
+            except Exception:
+                pass
 
         info_lines = [
             f"━━━━━━━━━━ 基本信息 ━━━━━━━━━━",
@@ -1033,6 +1310,7 @@ class ClinicalPharmacyAppNet:
             f"预测风险概率: {row.get('预测风险概率', '')}",
             f"风险等级: {row.get('风险等级', '')}",
             f"训练标签 (0=低危, 1=高危): {row.get('标签_高危', '')}",
+            f"SHAP 瀑布图: {row.get('SHAP图', '(未存档)')}",
         ]
         text.insert("1.0", "\n".join(info_lines))
         text.config(state="disabled")
@@ -1086,115 +1364,164 @@ class ClinicalPharmacyAppNet:
         try:
             os.remove(SAVED_CASES_FILE)
             self.session_stats["saved"] = 0
+            self._update_stats()
             Messagebox.show_info("已清空", "病例库已删除。", parent=self.root)
         except Exception as e:
             Messagebox.show_error("失败", str(e), parent=self.root)
 
-    # ================= 6. LLM =================
+    # ------------------------------------------------ ----------
+    #          STEP 03：DeepSeek 在线 API（真流式输出）
+    # ------------------------------------------------ ----------
+    def _load_saved_key(self):
+        try:
+            if os.path.exists(API_KEY_FILE):
+                with open(API_KEY_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                key = data.get("api_key", "")
+                if key:
+                    self.var_api_key.set(key)
+                    self.var_remember_key.set(True)
+        except Exception:
+            pass
+
+    def _save_or_clear_key(self):
+        try:
+            if self.var_remember_key.get():
+                with open(API_KEY_FILE, "w", encoding="utf-8") as f:
+                    json.dump({"api_key": self.var_api_key.get().strip()}, f)
+            else:
+                if os.path.exists(API_KEY_FILE):
+                    os.remove(API_KEY_FILE)
+        except Exception:
+            pass
+
     def run_llm_analysis(self, model):
         if self.llm_running:
             return
         if not self.last_prediction:
-            Messagebox.show_warning("提示", "请先完成 STEP 02 模型预测！", parent=self.root)
+            Messagebox.show_warning("提示", "请先完成 STEP 02 在线预测！", parent=self.root)
             return
+        try:
+            api_key = check_api_key(self.var_api_key.get())
+        except ValueError as e:
+            Messagebox.show_warning("缺少 API Key", str(e), parent=self.root)
+            return
+        self._save_or_clear_key()
+
+        p = self.last_prediction
+        sys_p, user_p = build_prompts(p["features"], p["patient_info"], p["prob"], p["level"])
 
         self.llm_running = True
-        self.llm_stop_flag = False
-        for btn in self.llm_buttons.values():
-            btn.config(state="disabled")
+        self.llm_stop_flag.clear()
+        self._set_llm_buttons_state("disabled")
         self.btn_stop_llm.config(state="normal")
         self.btn_predict.config(state="disabled")
+        self.btn_save.config(state="disabled")
 
         self.txt_llm.delete(1.0, tk.END)
-        self.lbl_llm_status.config(text=f"🤔 {model['name']} 思考中...", bootstyle="info")
+        self.lbl_llm_status.config(text=f"🌐 {model['name']} 连接中（在线 API 流式输出）...", bootstyle="info")
+        self.txt_llm.insert(tk.END, f"── {model['name']} · {model['source']} ──\n", "think_header")
 
-        features, patient_info, prob, level, shap_text = self.last_prediction
-        api_key = self.var_api_key.get().strip()
+        if model["model_id"] == "deepseek-reasoner":
+            self.txt_llm.insert(tk.END, "💭 思考过程 (R1 实时推理链):\n", "think_header")
 
-        if api_key and "DeepSeek" in model["name"]:
-            self.txt_llm.insert(tk.END, "🌐 正在调用 DeepSeek 云端 API...\n", "think_header")
-            self.txt_llm.insert(tk.END, "（如网络不通将自动回退到本地模拟）\n\n", "think_content")
-            self.root.update()
+        t = threading.Thread(target=self._worker_llm,
+                             args=(api_key, model, sys_p, user_p), daemon=True)
+        t.start()
 
-        thinking, answer = llm_response(patient_info, features, prob, level, model["name"], api_key)
+    def _worker_llm(self, api_key, model, sys_p, user_p):
+        """后台线程：调用 DeepSeek 流式 API，通过队列向 UI 逐段推送"""
+        try:
+            def on_chunk(tag, text):
+                self.q.put(("llm_chunk", tag, text))
 
-        self.llm_char_queue = []
-        for ch in "💭 思考过程:\n":
-            self.llm_char_queue.append((ch, "think_header"))
-        for ch in thinking:
-            self.llm_char_queue.append((ch, "think_content"))
-        for ch in "\n\n💡 智能回答:\n":
-            self.llm_char_queue.append((ch, "answer_header"))
-        for ch in answer:
-            self.llm_char_queue.append((ch, "answer_content"))
+            t0 = time.time()
+            answer, think = deepseek_stream(
+                api_key, model["model_id"], sys_p, user_p,
+                on_chunk=on_chunk, should_stop=self.llm_stop_flag.is_set)
+            dt = time.time() - t0
+            self.q.put(("llm_done", {"model": model["name"], "seconds": dt,
+                                     "answer": answer, "think": think,
+                                     "stopped": self.llm_stop_flag.is_set()}))
+        except Exception as e:
+            self.q.put(("llm_fail", str(e)))
 
-        self.root.after(200, self._stream_next_char)
-
-    def _stream_next_char(self):
-        if self.llm_stop_flag:
-            self.lbl_llm_status.config(text="⏹ 已停止生成", bootstyle="danger")
-            self.llm_running = False
-            for btn in self.llm_buttons.values():
-                btn.config(state="normal")
-            self.btn_stop_llm.config(state="disabled")
-            self.btn_predict.config(state="normal")
-            return
-        if not self.llm_char_queue:
-            self.lbl_llm_status.config(text="✅ 输出完成", bootstyle="success")
-            self.llm_running = False
-            for btn in self.llm_buttons.values():
-                btn.config(state="normal")
-            self.btn_stop_llm.config(state="disabled")
-            self.btn_predict.config(state="normal")
-            return
-        tag = self.llm_char_queue[0][1]
-        if tag in ("think_content", "think_header"):
-            self.lbl_llm_status.config(text="💭 深度思考中...", bootstyle="info")
-        elif tag in ("answer_content", "answer_header"):
-            self.lbl_llm_status.config(text="✍ 正在生成回答...", bootstyle="success")
-        char, tag = self.llm_char_queue.pop(0)
-        self.txt_llm.insert(tk.END, char, tag)
+    def _append_llm_chunk(self, tag, text):
+        ui_tag = "think_content" if tag == "think" else "answer_content"
+        self.txt_llm.insert(tk.END, text, ui_tag)
         self.txt_llm.see(tk.END)
-        if char == "\n":
-            delay = 8
-        elif char == " ":
-            delay = 2
-        elif char in "。.，,；;！":
-            delay = 5
+        if tag == "think":
+            self.lbl_llm_status.config(text="💭 R1 深度思考中（实时推理链）...", bootstyle="info")
         else:
-            delay = random.randint(4, 9)
-        self.root.after(delay, self._stream_next_char)
+            # R1 首段正式回答输出前插入标题分隔
+            if not getattr(self, "_answer_header_written", False):
+                self._answer_header_written = True
+                self.txt_llm.insert(tk.END, "\n\n💡 正式分析报告:\n", "answer_header")
+            self.lbl_llm_status.config(text="✍ 正在生成正式报告...", bootstyle="success")
+
+    def _finish_llm(self, info):
+        self.llm_running = False
+        self._answer_header_written = False
+        self._set_llm_buttons_state("normal")
+        self.btn_stop_llm.config(state="disabled")
+        self.btn_predict.config(state="normal")
+        self.btn_save.config(state="normal")
+        state_txt = "已手动停止" if info.get("stopped") else "输出完成"
+        self.lbl_llm_status.config(
+            text=f"✅ {state_txt} · 用时 {info['seconds']:.1f}s · {info['model']}",
+            bootstyle="success" if not info.get("stopped") else "warning")
+
+    def _fail_llm(self, err):
+        self.llm_running = False
+        self._answer_header_written = False
+        self.txt_llm.insert(tk.END, f"\n\n[调用失败] {err}\n", "think_header")
+        self._set_llm_buttons_state("normal")
+        self.btn_stop_llm.config(state="disabled")
+        self.btn_predict.config(state="normal")
+        self.btn_save.config(state="normal")
+        self.lbl_llm_status.config(text="✗ DeepSeek API 调用失败", bootstyle="danger")
 
     def stop_llm(self):
-        self.llm_stop_flag = True
+        self.llm_stop_flag.set()
 
     def clear_llm(self):
         if self.llm_running:
-            self.llm_stop_flag = True
+            self.llm_stop_flag.set()
         self.txt_llm.delete(1.0, tk.END)
+        self._answer_header_written = False
         if self.last_prediction:
-            self.lbl_llm_status.config(text="⚪ 大模型就绪，请选择模型启动分析", bootstyle="success")
+            self.lbl_llm_status.config(text="⚪ 大模型就绪，请选择 DeepSeek 模型启动分析", bootstyle="success")
         else:
-            self.lbl_llm_status.config(text="⚪ 请先完成 STEP 02 模型预测", bootstyle="secondary")
+            self.lbl_llm_status.config(text="⚪ 请先完成 STEP 02 在线预测", bootstyle="secondary")
 
+    # ------------------------------------------------ ----------
+    #                          关于
+    # ------------------------------------------------ ----------
     def show_about_info(self):
         Messagebox.show_info(
             title="关于本系统",
-            message="临床药学不良反应快速检测系统 - 外网手动输入版 V1.0\n"
-                    "版权所有 © 2024 临床药学室\n\n"
-                    "功能说明：\n"
-                    "• 手动输入 11 个 CatBoost 特征\n"
-                    "• 本地模型推理 + SHAP 归因\n"
-                    "• DeepSeek 本地/云端 API 双模式\n"
-                    "• 病例保存 + 病例库 + 训练数据导出\n\n"
-                    "声明：所有输入数据仅保存在本地 CSV 中，\n"
-                    "如使用云端 API 会发送必要字段至 API 端点。",
+            message=(f"临床药学不良反应快速检测系统 - 在线协同版 {APP_VERSION}\n"
+                     "版权所有 © 2024 蚌埠医科大学第二附属医院临床药学室\n\n"
+                     "功能说明：\n"
+                     "• 手动输入 11 个特征，实时上传至在线 CatBoost 模型\n"
+                     f"  （{SERVER_URL}，Cancer Medicine 2026;15:e72020）\n"
+                     "• 自动抓取服务端动态生成的 SHAP 瀑布图\n"
+                     "• DeepSeek 在线 API 流式药学分析报告"
+                     "（GPT-6 Astra / Ollama 按钮为预留接口）\n"
+                     "• 病例保存 + SHAP 图存档 + 病例库 + 训练数据导出\n\n"
+                     "声明：所有输入数据仅保存在本地 CSV 中；使用在线预测\n"
+                     "会将 11 项指标发送至预测服务器；使用云端 API 会发送\n"
+                     "必要字段至 DeepSeek API。结果仅供临床参考。"),
             parent=self.root
         )
 
 
 # ================= 启动程序 =================
 if __name__ == "__main__":
-    root = ttk.Window(themename="cosmo", iconphoto='png_title_32.png')
-    app = ClinicalPharmacyAppNet(root=root)
+    root = ttk.Window(themename="cosmo")
+    try:
+        root.iconphoto(True, tk.PhotoImage(file="png_title_32.png"))
+    except Exception:
+        pass
+    app = ClinicalPharmacyAppOnline(root=root)
     root.mainloop()
