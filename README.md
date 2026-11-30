@@ -14,7 +14,7 @@
 
 ## 🎬 Demo
 
-<video src="demo.mp4" controls width="920" preload="metadata" poster="preview.png">
+<video src="demo.mp4" controls width="920" preload="metadata">
   Your browser does not support HTML5 video.
 </video>
 
