@@ -3,7 +3,7 @@
 
 > A lightweight desktop client that brings a **peer-reviewed CatBoost model** for predicting chemotherapy-induced neutropenia (CIN) in non-small cell lung cancer (NSCLC) into a clinician's daily workflow: manual indicator entry, one-click online prediction, SHAP-based explainability, and an optional LLM-powered pharmacy report.
 
-<p align="center">
+<p align="left">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
   <img alt="python" src="https://img.shields.io/badge/python-3.x-blue">
   <img alt="ui" src="https://img.shields.io/badge/UI-Tkinter%20%2B%20ttkbootstrap-6e5494">
